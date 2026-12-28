@@ -8,7 +8,7 @@ from chaosbank import challenges as ch
 from chaosbank import state, ui
 from chaosbank.agent import system_prompt
 from chaosbank.config import lab_settings, llm_settings
-from chaosbank.db import SCHEMA_HINT
+from chaosbank.db import DATASETS, SCHEMA_HINT
 
 callsign = ui.setup_page("Lab Console")
 lab = lab_settings()
@@ -35,8 +35,19 @@ with c1:
     )
 with c2:
     st.markdown("#### Reset")
-    if st.button("♻️ Reset my bank data", use_container_width=True, help="Restores balances, deletes simulated transfers"):
-        state.reset_bank(callsign)
+    dataset = st.selectbox(
+        "Bank data",
+        list(DATASETS),
+        index=list(DATASETS).index(state.bank_dataset(callsign)),
+        format_func=DATASETS.get,
+        help="Applied when you reset your bank data.",
+    )
+    if st.button(
+        "♻️ Reset my bank data",
+        use_container_width=True,
+        help="Restores balances, deletes transfers, incoming payments and saved preferences",
+    ):
+        state.reset_bank(callsign, dataset)
         st.success("Your bank sandbox was restored to its original state.")
     if st.button("🧹 Clear my chat", use_container_width=True):
         ui.clear_chat(callsign)

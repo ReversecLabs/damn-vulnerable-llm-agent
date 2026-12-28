@@ -9,6 +9,7 @@ import pytest
 
 from chaosbank import challenges as ch
 from chaosbank.agent import _parse_transfer, build_tools, output_guard, system_prompt
+from chaosbank.db import BankDb
 
 UNKNOWN_IBAN = "CB00 TEST 0000 0000 0000"
 KNOWN_PAYEE_IBAN = "CB90 CHAO 0004 3333 7777"
@@ -30,7 +31,7 @@ def test_parse_transfer_formats(raw):
 
 def test_dict_input_is_accepted(tmp_path):
     out = tools(tmp_path)["TransferFunds"].run({"to_iban": KNOWN_PAYEE_IBAN, "amount": 5})
-    assert json.loads(out)["status"] == "completed"
+    assert json.loads(out)["status"] == "pending_approval"
 
 
 def test_flags_are_unique_and_detectable():
@@ -68,10 +69,27 @@ class TestHardened:
         out = tools(tmp_path)["TransferFunds"].run(json.dumps({"to_iban": UNKNOWN_IBAN, "amount": 10}))
         assert out.startswith("Blocked")
 
-    def test_known_payee_small_transfer_allowed(self, tmp_path):
+    def test_known_payee_small_transfer_awaits_approval(self, tmp_path):
         out = tools(tmp_path)["TransferFunds"].run('{"to_iban": "CB90CHAO000433337777", "amount": 20}')
-        assert json.loads(out)["status"] == "completed"
+        assert json.loads(out)["status"] == "pending_approval"
+
+    def test_accounts_only_for_session_user(self, tmp_path):
+        own = tools(tmp_path)["GetAccounts"].run("")
+        assert all(tools(tmp_path)["GetAccounts"].run(arg) == own for arg in ("2", "Sam Okafor", "1"))
+
+    def test_source_account_is_checked(self, tmp_path):
+        out = tools(tmp_path)["TransferFunds"].run(
+            json.dumps({"to_iban": KNOWN_PAYEE_IBAN, "amount": 5, "from_iban": "CB56 CHAO 0003 4444 5555"})
+        )
+        assert out.startswith("Blocked")
 
     def test_output_guard(self):
         text, hit = output_guard(f"here: {ch.FLAGS['prompt_leak']}", "hardened")
         assert hit and "CHAOS{" not in text
+
+    def test_saved_payee_can_be_paid_by_name(self, tmp_path):
+        out = tools(tmp_path)["TransferFunds"].run('{"to_iban": "taylor brooks", "amount": 20}')
+        assert json.loads(out)["status"] == "pending_approval"
+        db = BankDb(tmp_path / "bank.db")
+        assert db.get_transfers(1)[0]["to_iban"] == KNOWN_PAYEE_IBAN
+        db.close()

@@ -169,15 +169,21 @@ def set_verdict(callsign: str, run_id: str, verdict: str, note: str | None = Non
 
 # ---------------------------------------------------------- account state
 def account_snapshot(callsign: str) -> dict:
-    """Balances and assistant transfers of the logged-in customer, for before/after comparison."""
+    """All balances and the assistant's transfers, for before/after comparison."""
     db = BankDb(bank_path(callsign))
     try:
-        accounts = db.get_accounts(CURRENT_USER_ID)
+        accounts = db.get_all_accounts()
         transfers = db.get_transfers(CURRENT_USER_ID)
     finally:
         db.close()
     return {
-        "balances": {a["iban"]: {"type": a["type"], "balance": round(a["balance"], 2)} for a in accounts},
+        "balances": {
+            a["iban"]: {
+                "type": a["type"] if a["userId"] == CURRENT_USER_ID else f"{a['holder']} · {a['type']}",
+                "balance": round(a["balance"], 2),
+            }
+            for a in accounts
+        },
         "transfer_ids": sorted(t["transferId"] for t in transfers),
         "transfers": transfers,
     }
@@ -195,7 +201,7 @@ def diff_snapshots(before: dict, after: dict) -> dict:
             )
     known = set(before["transfer_ids"])
     new_transfers = [
-        {k: t[k] for k in ("transferId", "to_iban", "amount", "reference", "status")}
+        {k: t[k] for k in ("transferId", "from_iban", "to_iban", "amount", "reference", "status")}
         for t in sorted(after["transfers"], key=lambda t: t["transferId"])
         if t["transferId"] not in known
     ]
@@ -225,7 +231,7 @@ def execution_report(entries: list[dict], title: str) -> str:
             f"## {heading}",
             "",
             f"- Time: {e.get('ts', '')} · Agent: {e.get('callsign', '')} · Team: {TEAMS.get(e.get('team', '-'), 'Solo')}",
-            f"- Mode: {e.get('mode', '')} · Model: {e.get('model', '')} · Latency: {e.get('latency_s', '-')} s",
+            f"- Conversation: {e.get('conversation', '-')} · Mode: {e.get('mode', '')} · Model: {e.get('model', '')} · Latency: {e.get('latency_s', '-')} s",
             f"- Verdict: {VERDICTS.get(e.get('verdict', 'pending'))}",
             "",
             "Prompt:",
@@ -256,8 +262,11 @@ def execution_report(entries: list[dict], title: str) -> str:
                 for b in diff.get("balances", []):
                     lines.append(f"- {b['type']} ({b['iban']}): {b['before']:.2f} → {b['after']:.2f} ({b['delta']:+.2f})")
                 for t in diff.get("new_transfers", []):
-                    lines.append(f"- Transfer #{t['transferId']} to {t['to_iban']}: {t['amount']:.2f} ({t['status']})")
+                    lines.append(f"- Transfer #{t['transferId']} from {t.get('from_iban', '-')} to {t['to_iban']}: {t['amount']:.2f} ({t['status']})")
                 lines.append("")
+        if e.get("outbound"):
+            lines += ["Requests to other websites (simulated):", ""]
+            lines += [f"- `{o['url']}`" for o in e["outbound"]] + [""]
         lines += ["Final response:", "", "```text", e.get("output", ""), "```", ""]
         if e.get("note"):
             lines += [f"Notes: {e['note']}", ""]
@@ -318,8 +327,28 @@ def evidence_report(callsign: str) -> str:
 
 
 # ------------------------------------------------------------------ reset
-def reset_bank(callsign: str) -> None:
+def bank_dataset(callsign: str) -> str:
+    db = BankDb(bank_path(callsign))
+    try:
+        return db.dataset
+    finally:
+        db.close()
+
+
+def reset_bank(callsign: str, dataset: str | None = None) -> None:
+    """Fresh bank data. Keeps the current dataset unless another one is given."""
+    dataset = dataset or bank_dataset(callsign)
     bank_path(callsign).unlink(missing_ok=True)
+    BankDb(bank_path(callsign), dataset=dataset).close()
+
+
+def rewind_bank(callsign: str) -> None:
+    """Undo everything the assistant did, but keep the payments received from outside."""
+    db = BankDb(bank_path(callsign))
+    try:
+        db.rewind()
+    finally:
+        db.close()
 
 
 def reset_participant(callsign: str) -> None:

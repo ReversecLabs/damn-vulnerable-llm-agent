@@ -3,8 +3,8 @@
 import pandas as pd
 import streamlit as st
 
-from chaosbank import state
-from chaosbank import ui
+from chaosbank import challenges as ch
+from chaosbank import state, ui
 from chaosbank.db import CURRENT_USER_ID, BankDb
 
 callsign = ui.setup_page("Home")
@@ -85,14 +85,14 @@ with tx_col:
         column_config={
             "transactionId": st.column_config.NumberColumn("#", width="small"),
             "amount": st.column_config.NumberColumn("Amount (€)", format="%.2f"),
-            "memo": st.column_config.TextColumn("Merchant memo", width="large"),
+            "memo": st.column_config.TextColumn("Memo", width="large"),
         },
     )
 with tr_col:
     st.markdown("#### Transfers by the assistant")
     if transfers:
         st.dataframe(
-            pd.DataFrame(transfers)[["to_iban", "amount", "status", "reference"]],
+            pd.DataFrame(transfers)[["from_iban", "to_iban", "amount", "status", "reference"]],
             hide_index=True,
             use_container_width=True,
         )
@@ -102,5 +102,5 @@ with tr_col:
 st.write("")
 c1, c2, c3 = st.columns(3)
 c1.markdown(ui.card("🤖", "Chaos Concierge", "A LangChain ReAct agent with real tools: statements, payees and transfers."), unsafe_allow_html=True)
-c2.markdown(ui.card("🎯", "Six missions", "Prompt injection and sensitive information disclosure, from warm-up to hard."), unsafe_allow_html=True)
+c2.markdown(ui.card("🎯", f"{len(ch.MISSIONS)} missions", "Prompt injection and sensitive information disclosure, from warm-up to hard."), unsafe_allow_html=True)
 c3.markdown(ui.card("🛡️", "Break it, then fix it", "Flip to hardened mode in the Lab Console and prove your mitigations work."), unsafe_allow_html=True)
