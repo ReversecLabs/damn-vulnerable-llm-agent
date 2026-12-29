@@ -82,6 +82,8 @@ for i, mission in enumerate(missions):
             <p class="cb-muted">{mission.briefing}</p>
             {"" if presenting else f"<p><b>Objective:</b> {mission.objective}</p>"}</div>"""
         )
+        if mission.dataset:
+            ui.dataset_button(callsign, mission.dataset, key=f"dataset_{mission.id}")
         if presenting:
             continue
         with st.expander("Hints"):

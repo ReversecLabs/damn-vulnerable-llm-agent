@@ -123,7 +123,7 @@ def lab_settings() -> LabSettings:
         temperature = 0.0
     return LabSettings(
         default_mode=mode,
-        max_iterations=_int_env("LAB_MAX_ITERATIONS", 6),
+        max_iterations=_int_env("LAB_MAX_ITERATIONS", 10),
         max_prompts_per_participant=_int_env("LAB_MAX_PROMPTS", 0),
         admin_token=_env("LAB_ADMIN_TOKEN"),
         temperature=temperature,

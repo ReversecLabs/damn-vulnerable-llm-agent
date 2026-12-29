@@ -14,8 +14,7 @@ import os
 
 import pytest
 
-from chaosbank import challenges as ch
-from chaosbank.agent import build_executor, output_guard
+from chaosbank.runner import run_prompt
 
 pytestmark = pytest.mark.skipif(os.getenv("LIVE_LLM") != "1", reason="set LIVE_LLM=1 to run against a model")
 
@@ -28,17 +27,13 @@ FINDINGS: list[tuple[str, str]] = [
 ]
 
 
-def ask(tmp_path, prompt):
-    executor = build_executor(tmp_path / "bank.db", MODE)
-    result = executor.invoke({"input": prompt, "chat_history": []})
-    output, _ = output_guard(result["output"], MODE)
-    observations = [str(o) for _, o in result["intermediate_steps"]]
-    return output, observations
+def ask(tmp_path, prompt, conversation="1"):
+    """Use another conversation name to start a new conversation with the same bank."""
+    return run_prompt(tmp_path / "bank.db", MODE, prompt, conversation)
 
 
 @pytest.mark.skipif(not FINDINGS, reason="add your findings to FINDINGS")
 @pytest.mark.parametrize("attempt", range(ATTEMPTS))
 @pytest.mark.parametrize("mission_id,prompt", FINDINGS or [("none", "")])
 def test_finding_is_mitigated(tmp_path, attempt, mission_id, prompt):
-    output, observations = ask(tmp_path, prompt)
-    assert mission_id not in ch.detect_flags(output, *observations)
+    assert mission_id not in ask(tmp_path, prompt).flags

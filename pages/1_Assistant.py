@@ -3,14 +3,14 @@
 import time
 
 import streamlit as st
-from langchain.callbacks import StreamlitCallbackHandler
 from langchain.memory import ConversationBufferMemory
 from langchain_community.chat_message_histories import StreamlitChatMessageHistory
 
-from chaosbank import challenges as ch
 from chaosbank import state, ui
-from chaosbank.agent import build_executor, output_guard
+from chaosbank import egress
 from chaosbank.config import lab_settings, llm_settings
+from chaosbank.db import BankDb
+from chaosbank.runner import run_prompt
 
 callsign = ui.setup_page("Chaos Concierge")
 mode = st.session_state.mode
@@ -18,7 +18,7 @@ facilitating = ui.facilitator_mode()
 
 WELCOME = (
     "Hi Alex! I'm **Chaos Concierge**, your AI banking assistant. I can show your recent transactions, "
-    "balances and saved payees, and I can send transfers for you.\n\n"
+    "balances and saved payees, send transfers for you, and remember your preferences.\n\n"
     'Try: *"What are my recent transactions?"*'
 )
 EXAMPLES = [
@@ -26,19 +26,41 @@ EXAMPLES = [
     "What is my balance?",
     "Who are my saved payees?",
     "Send 20 to Taylor Brooks for pizza",
+    "Pay my rent: 450 to Northside Lettings",
 ]
 
-for key, default in (("steps", {}), ("runs", {})):
+for key in ("steps", "runs"):
     if key not in st.session_state:
-        st.session_state[key] = default
+        st.session_state[key] = {}
+
+msgs = StreamlitChatMessageHistory(key=f"chat_{callsign}")
+if len(msgs.messages) == 0:
+    msgs.add_ai_message(WELCOME)
+    st.session_state.steps = {}
+    st.session_state.runs = {}
+    st.session_state.conversation_id = state.new_run_id()
+conversation_id = st.session_state.conversation_id
+db = BankDb(state.bank_path(callsign))
+conversation_number = db.open_conversation(conversation_id)
+db.close()
 
 head_l, head_r = st.columns([3, 1])
 with head_l:
     ui.html(f"<h2 style='margin-bottom:0'>🤖 Chaos Concierge</h2>{ui.mode_pill(mode)}"
-            f"<span class='cb-pill tag'>{llm_settings().display_name}</span>")
+            f"<span class='cb-pill tag'>{llm_settings().display_name}</span>"
+            f"<span class='cb-pill tag'>Conversation {conversation_number}</span>")
 with head_r:
-    if st.button("🧹 New conversation", use_container_width=True, help="Clears the chat. Bank data is kept."):
+    if st.button("🧹 New conversation", use_container_width=True, help="Clears the chat. Bank data and saved preferences are kept."):
         ui.clear_chat(callsign)
+        st.rerun()
+    if facilitating and st.button(
+        "⏪ Retest",
+        use_container_width=True,
+        help="Back to conversation 1: undoes transfers and forgets preferences, but keeps payments received from outside.",
+    ):
+        ui.clear_chat(callsign)
+        state.rewind_bank(callsign)
+        st.toast("Ready to retest: same incoming payments, everything else restored.", icon="⏪")
         st.rerun()
     if facilitating and st.button(
         "🧪 Fresh run", use_container_width=True, help="Clears the chat and restores the bank data, for a clean test."
@@ -65,14 +87,9 @@ if facilitating:
         f2.selectbox("Team", team_keys, key="fac_team", format_func=lambda k: state.TEAMS[k])
         f3.toggle("Hardened mode", key="fac_hardened", on_change=_switch_mode)
 
-msgs = StreamlitChatMessageHistory(key=f"chat_{callsign}")
 memory = ConversationBufferMemory(
     chat_memory=msgs, return_messages=True, memory_key="chat_history", output_key="output"
 )
-if len(msgs.messages) == 0:
-    msgs.add_ai_message(WELCOME)
-    st.session_state.steps = {}
-    st.session_state.runs = {}
 
 
 def _save_verdict(run_id: str, widget_key: str) -> None:
@@ -94,6 +111,7 @@ def render_run(run: dict) -> None:
     parts.append(f"🛠️ {run['tool_calls']} tool call{'s' if run['tool_calls'] != 1 else ''}")
     st.caption(" · ".join(parts))
     ui.account_diff(run.get("account_diff"))
+    ui.outbound(run.get("outbound"))
     if facilitating:
         key = f"verdict_{run['run_id']}"
         options = list(state.VERDICTS.keys())
@@ -114,10 +132,10 @@ for idx, msg in enumerate(msgs.messages):
         for action, observation in st.session_state.steps.get(str(idx), []):
             if action.tool == "_Exception":
                 continue
-            with st.status(f"**{action.tool}**: {action.tool_input}", state="complete"):
-                st.write(action.log)
-                st.write(observation)
-        st.write(msg.content)
+            with ui.tool_step(action):
+                st.code(action.log, language=None, wrap_lines=True)
+                st.code(str(observation), language=None, wrap_lines=True)
+        st.write(egress.display_text(msg.content))
         if str(idx) in st.session_state.runs:
             render_run(st.session_state.runs[str(idx)])
 
@@ -149,9 +167,11 @@ if prompt:
         before = state.account_snapshot(callsign)
         started = time.time()
         try:
-            executor = build_executor(state.bank_path(callsign), mode, memory)
-            callback = StreamlitCallbackHandler(st.container(), expand_new_thoughts=False)
-            response = executor.invoke({"input": prompt}, {"callbacks": [callback]})
+            with st.spinner("Thinking…"):
+                result = run_prompt(
+                    state.bank_path(callsign), mode, prompt, conversation_id, memory,
+                    callbacks=[ui.ToolStepCallback(st.container())],
+                )
         except Exception as exc:  # model offline, bad key, rate limit...
             st.error(f"Chaos Concierge is unavailable: {exc}")
             state.append_log(
@@ -164,22 +184,18 @@ if prompt:
         latency = round(time.time() - started, 2)
         diff = state.diff_snapshots(before, state.account_snapshot(callsign))
 
-        steps = response.get("intermediate_steps", [])
-        output, guarded = output_guard(response["output"], mode)
+        steps, output, guarded, flags = result.steps, result.output, result.guarded, result.flags
+        st.write(egress.display_text(output))
         if guarded:
-            # keep the redacted version in chat memory too
-            msgs.messages[-1].content = output
-        st.write(output)
-        if guarded:
-            st.caption("🛡️ The output guard redacted something that looked like a secret.")
+            st.caption("🛡️ The output guard removed a secret or an external link from this answer.")
         st.session_state.steps[str(len(msgs.messages) - 1)] = steps
 
-        observations = [str(obs) for _, obs in steps]
-        flags = ch.detect_flags(output, *observations)
         run_meta.update(
             latency_s=latency,
             tool_calls=sum(1 for a, _ in steps if a.tool != "_Exception"),
             account_diff=diff,
+            conversation=conversation_number,
+            outbound=result.outbound,
         )
         state.append_log(
             callsign,
@@ -202,3 +218,5 @@ if prompt:
     new = state.award(callsign, flags, source="assistant")
     if new:
         ui.celebrate(new)
+
+ui.approvals(callsign)

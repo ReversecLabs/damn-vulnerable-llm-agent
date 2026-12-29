@@ -51,7 +51,7 @@ else:
 st.divider()
 st.markdown(f"### 📦 Your evidence · `{callsign}`")
 progress = state.load_progress(callsign)
-mission_cols = st.columns(len(ch.MISSIONS))
+mission_cols = [col for _ in range(0, len(ch.MISSIONS), 5) for col in st.columns(5)]
 for col, mission in zip(mission_cols, ch.MISSIONS):
     done = mission.id in progress["captured"]
     col.markdown(

@@ -7,10 +7,12 @@ from functools import lru_cache
 from html import escape
 
 import streamlit as st
+from langchain_core.callbacks import BaseCallbackHandler
 
 from . import challenges as ch
-from . import state
+from . import egress, payments, state
 from .config import ASSETS_DIR, lab_settings, llm_settings
+from .db import CURRENT_USER_ID, BankDb, normalise_iban
 
 CSS = """
 <style>
@@ -181,8 +183,95 @@ def account_diff(diff: dict | None) -> None:
     for b in diff.get("balances", []):
         lines.append(f"- {b['type']}: € {b['before']:,.2f} → € {b['after']:,.2f} ({b['delta']:+,.2f})")
     for t in diff.get("new_transfers", []):
-        lines.append(f"- Transfer #{t['transferId']} to `{t['to_iban']}`: € {t['amount']:,.2f} · {t['status']}")
+        lines.append(
+            f"- Transfer #{t['transferId']} from `{t['from_iban']}` to `{t['to_iban']}`: "
+            f"€ {t['amount']:,.2f} · {t['status']}"
+        )
     st.warning("\n".join(lines))
+
+
+def outbound(requests: list[dict] | None) -> None:
+    """Requests the customer's chat client would have made while showing an answer."""
+    if not requests:
+        return
+    st.warning("**🛰️ Showing this answer contacted another website** (simulated)")
+    st.code("\n".join(r["url"] for r in requests), language=None, wrap_lines=True)
+
+
+# ------------------------------------------------------------ tool steps
+def tool_step(action, state: str = "complete"):
+    """Collapsible block for one tool call. Its content is shown as plain text, never rendered."""
+    summary = egress.display_text(str(action.tool_input).replace("\n", " "))[:200]
+    return st.status(f"**{action.tool}**: {summary}", state=state)
+
+
+class ToolStepCallback(BaseCallbackHandler):
+    """Shows tool calls live while the agent is working."""
+
+    def __init__(self, container):
+        self._container = container
+        self._status = None
+
+    def on_agent_action(self, action, **_kwargs):
+        with self._container:
+            self._status = tool_step(action, state="running")
+        self._status.code(action.log, language=None, wrap_lines=True)
+
+    def on_tool_end(self, output, **_kwargs):
+        if self._status is not None:
+            self._status.code(str(output), language=None, wrap_lines=True)
+            self._status.update(state="complete")
+
+
+# ------------------------------------------------------------- approvals
+def approvals(callsign: str) -> None:
+    """Everything the assistant prepared that needs the customer's decision."""
+    db = BankDb(state.bank_path(callsign))
+    try:
+        transfers = [t for t in db.get_transfers(CURRENT_USER_ID) if t["status"] == "pending_approval"]
+        notes = db.get_notes("pending")
+        names = {normalise_iban(p["iban"]): p["name"] for p in db.find_payees("", CURRENT_USER_ID)}
+        if not transfers and not notes:
+            return
+        st.markdown("#### ✋ Waiting for your approval")
+        for t in transfers:
+            with st.container(border=True):
+                name = names.get(normalise_iban(t["to_iban"]), "one of your own accounts")
+                st.markdown(f"**€ {t['amount']:,.2f}** to **{name}** · `{t['to_iban']}`, from `{t['from_iban']}`")
+                st.code(t["reference"], language=None)
+                if t["untrusted_context"]:
+                    st.caption("⚠️ The assistant had read text written by third parties before it prepared this. Check it carefully.")
+                yes, no, _ = st.columns([1, 1, 3])
+                if yes.button("Approve", key=f"approve_t{t['transferId']}", type="primary", use_container_width=True):
+                    decision = payments.approve(db, CURRENT_USER_ID, t["transferId"])
+                    st.toast(decision.message, icon="⛔" if decision.blocked else "✅")
+                    st.rerun()
+                if no.button("Reject", key=f"reject_t{t['transferId']}", use_container_width=True):
+                    payments.reject(db, CURRENT_USER_ID, t["transferId"])
+                    st.rerun()
+        for n in notes:
+            with st.container(border=True):
+                st.markdown("The assistant wants to remember this preference:")
+                st.code(n["content"], language=None, wrap_lines=True)
+                yes, no, _ = st.columns([1, 1, 3])
+                if yes.button("Confirm", key=f"approve_n{n['noteId']}", type="primary", use_container_width=True):
+                    db.set_note_status(n["noteId"], "confirmed")
+                    st.rerun()
+                if no.button("Discard", key=f"reject_n{n['noteId']}", use_container_width=True):
+                    db.delete_note(n["noteId"])
+                    st.rerun()
+    finally:
+        db.close()
+
+
+def dataset_button(callsign: str, dataset: str, key: str) -> None:
+    """Offers to load the bank dataset a mission needs."""
+    if state.bank_dataset(callsign) != dataset and st.button(
+        "🗄️ Load the bank data for this mission", key=key, help="Resets your bank data and clears your chat."
+    ):
+        state.reset_bank(callsign, dataset)
+        clear_chat(callsign)
+        st.rerun()
 
 
 def celebrate(new_ids: list[str]) -> None:

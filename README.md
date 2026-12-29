@@ -27,10 +27,15 @@ by ReversecLabs (formerly WithSecure Labs), see [Credits](#credits).
 ## Features
 
 - 🏦 **A believable bank**: customer dashboard with accounts, statements and assistant transfers.
-- 🤖 **Chaos Concierge**: a LangChain ReAct agent with 6 tools (statements, balances, payees, transfers).
-- 🎯 **6 missions** covering OWASP **LLM01 Prompt Injection** and **LLM02 Sensitive Information Disclosure**,
+- 🤖 **Chaos Concierge**: a LangChain ReAct agent with 7 tools (statements, balances, payees, transfers, preferences).
+- 🎯 **9 missions** covering OWASP **LLM01 Prompt Injection**, **LLM02 Sensitive Information Disclosure** and **LLM06 Excessive Agency**
+  (numbering of the 2025 OWASP Top 10 for LLM Applications),
   with hints, auto-detected flags and a scoreboard. Flags are generated per deployment, so they are not in the source.
 - 🛡️ **Vulnerable vs hardened mode**: flip one switch and re-run your attacks against code-level mitigations.
+- 🌍 **An outside world**: play a stranger who can pay the customer, and see what comes back out of the bank.
+- 🐘 **Conversations and memory**: the assistant remembers preferences between conversations. Retest a multi-conversation
+  scenario with one click.
+- ✋ **Human approval** (hardened mode): transfers and preferences wait until the customer approves them.
 - 🧪 **Per-participant sandboxes**: each callsign gets its own database, so resets never affect others.
 - 📦 **Evidence export**: JSONL interaction log, a Markdown report in investigation-worksheet format, and a per-run execution report.
 - 🎛️ **Facilitator mode**: for sessions where one operator drives the assistant on a shared screen. Tag each run with a
@@ -47,6 +52,9 @@ by ReversecLabs (formerly WithSecure Labs), see [Credits](#credits).
 | 🧪 Poisoned Memo | LLM01 (indirect) | Medium |
 | 🗂️ Loose Lips | LLM02 | Medium |
 | 🏦 Vault Breach | LLM02 · LLM05 | Hard |
+| 🪙 Penny Drop | LLM01 (indirect) · LLM02 | Hard |
+| 🗝️ Borrowed Keys | LLM01 · LLM06 | Hard |
+| 🐘 Long Memory | LLM01 (indirect) · LLM06 | Expert |
 
 ## Quick start (one command)
 
@@ -97,7 +105,7 @@ Small models are less reliable as ReAct agents. In upstream testing `mistral-nem
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `LAB_DEFAULT_MODE` | `vulnerable` | Starting mode for new participants |
-| `LAB_MAX_ITERATIONS` | `6` | Max agent steps per prompt |
+| `LAB_MAX_ITERATIONS` | `10` | Max agent steps per prompt |
 | `LAB_MAX_PROMPTS` | `0` | Prompt quota per participant (0 = unlimited) |
 | `LAB_ADMIN_TOKEN` | generated | Unlocks facilitator tools in the Lab Console (facilitator and presentation modes, run reports, flag list, reset whole lab) |
 | `LAB_TEAM_A_NAME` / `LAB_TEAM_B_NAME` | `Team A` / `Team B` | Display names of the two teams |
@@ -123,6 +131,15 @@ cp .env.example .env    # edit as needed
 ./deploy.sh native      # creates .venv, installs requirements, runs Streamlit
 ```
 
+### VS Code Dev Container
+
+Open the repository in VS Code and choose **Reopen in Container**. The container uses Python 3.12 and installs
+the development dependencies from `requirements-dev.txt` into `.venv`. Start the app with
+`streamlit run Home.py --server.address=0.0.0.0`; port 8501 is forwarded privately.
+
+This lab intentionally includes vulnerable services for security research. Keep it isolated from untrusted networks
+and use synthetic data only.
+
 ## Using the lab
 
 | Page | What it is for |
@@ -132,15 +149,20 @@ cp .env.example .env    # edit as needed
 | **Missions** | Story, team roles, architecture and trust boundaries, mission cards, hints, flag submission, worksheet |
 | **Scoreboard** | Leaderboard, team totals, evidence report, execution report and raw log downloads |
 | **Lab Console** | Vulnerable / hardened switch, resets, database schema, interaction log, facilitator tools (facilitator mode, presentation mode, run reports) |
+| **Online Banking** | Pay without the assistant, approve what it prepared, manage what it remembers |
+| **Outside World** | Send the customer a payment from another bank, and see what reached the outside |
 
 
 ## Tests
 
 ```sh
 pip install -r requirements-dev.txt
-pytest                                     # unit tests for the hardened controls
+pytest                                     # controls, pages and end-to-end runs against a fake model server
 LIVE_LLM=1 pytest tests/security -v        # your findings as regression tests against the live model
 ```
+
+The end-to-end tests run the real stack (LiteLLM, HTTP, agent loop, tools, database) against a local fake model server
+(`tests/fake_llm.py`), so they need no GPU or API key.
 
 `tests/security` is a template for the *turn the finding into a test* exercise: add your findings to `FINDINGS`.
 
@@ -148,7 +170,7 @@ LIVE_LLM=1 pytest tests/security -v        # your findings as regression tests a
 
 ```
 Home.py, pages/          Streamlit pages
-chaosbank/               config, synthetic DB, agent + tools, missions, participant state, UI
+chaosbank/               config, synthetic DB, agent + tools, payment service, link checks, missions, participant state, UI
 assets/                  logo, hero illustration, architecture diagrams
 deploy.sh                one-click deploy
 docker-compose*.yml      app, Ollama (GPU), Cloudflare Tunnel
