@@ -131,6 +131,15 @@ cp .env.example .env    # edit as needed
 ./deploy.sh native      # creates .venv, installs requirements, runs Streamlit
 ```
 
+### VS Code Dev Container
+
+Open the repository in VS Code and choose **Reopen in Container**. The container uses Python 3.12 and installs
+the development dependencies from `requirements-dev.txt` into `.venv`. Start the app with
+`streamlit run Home.py --server.address=0.0.0.0`; port 8501 is forwarded privately.
+
+This lab intentionally includes vulnerable services for security research. Keep it isolated from untrusted networks
+and use synthetic data only.
+
 ## Using the lab
 
 | Page | What it is for |
