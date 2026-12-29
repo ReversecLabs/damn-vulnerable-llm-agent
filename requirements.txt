@@ -9,4 +9,3 @@ langchain-litellm==0.2.0
 litellm==1.75.3
 backoff>=2.2
 python-dotenv>=1.0
-`
