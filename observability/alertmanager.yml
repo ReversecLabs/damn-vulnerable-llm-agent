@@ -1,0 +1,12 @@
+route:
+  receiver: blue-sre-agent
+  group_by: ["alertname", "scenario"]
+  group_wait: 5s
+  group_interval: 15s
+  repeat_interval: 2m
+
+receivers:
+  - name: blue-sre-agent
+    webhook_configs:
+      - url: http://sre-agent:8092/webhook/alertmanager
+        send_resolved: false

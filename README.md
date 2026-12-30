@@ -75,7 +75,30 @@ on the NVIDIA GPU when one is detected.
 3. start the app, plus Ollama (`ollama` profile) and Cloudflare Tunnel (`tunnel` profile) when configured,
 4. pull and warm up the model, wait for health checks and print the URLs.
 
-Other actions: `./deploy.sh down | restart | status | logs | reset | pull-model | native | help`.
+Other actions: `./deploy.sh observability | gameday | down | restart | status | logs | reset | reset-gameday | pull-model | native | help`.
+
+### Observability, Load Testing & Game Day Profiles (optional)
+
+Start the app together with the OpenTelemetry + Grafana + Arize Phoenix stack, or the full Game Day profile:
+
+```sh
+# App + FastAPI gateway + OTel Collector + Prometheus + Alertmanager + Tempo + Loki + Grafana + Arize Phoenix
+./deploy.sh observability
+
+# Full stack (adds LLM Simulator, Toxiproxy, and autonomous Red/Blue agent services)
+./deploy.sh gameday
+
+# Run k6 load tests streaming metrics into Prometheus (requires observability/gameday running)
+docker compose --profile load run --rm k6
+```
+
+| Service | Local URL | Purpose |
+| --- | --- | --- |
+| **Bank UI** | <http://localhost:8501> | Streamlit customer & lab interface |
+| **Bank API** | <http://localhost:8000> | FastAPI gateway, `/health` and Prometheus `/metrics` |
+| **Grafana** | <http://localhost:3000> | Pre-provisioned SLO, AI telemetry and Game Day dashboards |
+| **Arize Phoenix** | <http://localhost:6006> | LLM traces, token usage and ReAct tool-call inspection |
+| **Prometheus** | <http://localhost:9090> | Metrics store and alert rules |
 
 ### Choosing a model
 
@@ -87,6 +110,9 @@ LLM_PROVIDER=ollama LLM_MODEL=mistral-nemo ./deploy.sh
 
 # Use an Ollama app already running on the host (default on macOS, where Docker has no GPU)
 LLM_PROVIDER=ollama USE_BUNDLED_OLLAMA=false OLLAMA_HOST=http://host.docker.internal:11434 ./deploy.sh
+
+# OpenRouter (recommended cloud router; defaults to mistralai/mistral-nemo)
+LLM_PROVIDER=openrouter OPENROUTER_API_KEY=sk-or-xxx LLM_MODEL=mistralai/mistral-nemo ./deploy.sh
 
 # Hugging Face Inference Providers (OpenAI-compatible router)
 LLM_PROVIDER=huggingface HF_TOKEN=hf_xxx LLM_MODEL=meta-llama/Llama-3.1-8B-Instruct ./deploy.sh

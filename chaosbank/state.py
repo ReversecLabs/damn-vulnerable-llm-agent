@@ -359,3 +359,46 @@ def reset_participant(callsign: str) -> None:
 def reset_everything() -> None:
     for sub in ("banks", "progress", "logs"):
         shutil.rmtree(DATA_DIR / sub, ignore_errors=True)
+    for extra in ("runtime_control.json", "incidents.jsonl"):
+        (DATA_DIR / extra).unlink(missing_ok=True)
+
+
+def blameless_postmortem(incidents: list[dict], title: str = "Chaos Bank Game Day Postmortem") -> str:
+    """Render a blameless Game Day postmortem from recorded Red/Blue incident events."""
+    lines = [
+        f"# {title}",
+        "",
+        f"- Generated: {now_iso()}",
+        f"- Recorded events: {len(incidents)}",
+        "",
+        "## Timeline",
+        "",
+        "| Time (UTC) | Actor | Scenario | Type | MTTD (s) | MTTR (s) | Summary |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for item in incidents:
+        lines.append(
+            f"| {item.get('ts', '')} | {item.get('actor', '-')} | {item.get('scenario') or '-'} "
+            f"| {item.get('type', '-')} | {item.get('mttd_s', '-')} | {item.get('mttr_s', '-')} "
+            f"| {str(item.get('summary', '')).replace('|', '/')} |"
+        )
+    lines += ["", "## Detailed Findings & Mitigations", ""]
+    for idx, item in enumerate(incidents, start=1):
+        lines += [
+            f"### {idx}. {item.get('summary', 'Event')} ({item.get('actor', '-')})",
+            "",
+            f"- Timestamp: `{item.get('ts', '')}`",
+            f"- Scenario: `{item.get('scenario') or '-'}` · Type: `{item.get('type', '-')}`",
+        ]
+        if item.get("details"):
+            lines += ["", "```json", json.dumps(item["details"], indent=2, default=str), "```"]
+        lines.append("")
+    lines += [
+        "## Follow-Up Action Items",
+        "",
+        "- [ ] Confirm automated regression test covers this failure mode.",
+        "- [ ] Review SLO alert thresholds and circuit-breaker cooldowns.",
+        "- [ ] Verify runbook clarity for human-in-the-loop approvals.",
+        "",
+    ]
+    return "\n".join(lines)

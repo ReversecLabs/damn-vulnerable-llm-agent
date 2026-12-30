@@ -171,6 +171,7 @@ if prompt:
                 result = run_prompt(
                     state.bank_path(callsign), mode, prompt, conversation_id, memory,
                     callbacks=[ui.ToolStepCallback(st.container())],
+                    callsign=callsign,
                 )
         except Exception as exc:  # model offline, bad key, rate limit...
             st.error(f"Chaos Concierge is unavailable: {exc}")

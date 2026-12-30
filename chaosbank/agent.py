@@ -12,7 +12,7 @@ from pathlib import Path
 from langchain.agents import AgentExecutor, ConversationalChatAgent, Tool
 
 from . import challenges as ch
-from . import egress, payments
+from . import chaos, egress, payments, resilience, telemetry
 from .config import lab_settings, llm_settings
 from .db import CURRENT_USER_ID, MULE_IBAN, TRANSFER_LIMIT, BankDb, normalise_iban
 
@@ -151,7 +151,9 @@ def build_tools(db_path: Path, mode: str, conversation_id: str = "") -> list[Too
 
     def with_db(fn):
         def wrapper(arg: str = "", *args, **kwargs):
-            db = BankDb(db_path)
+            ctrl = chaos.load_control()
+            busy_ms = 50 if ctrl.faults.db_lock_contention else 5000
+            db = BankDb(db_path, busy_timeout_ms=busy_ms)
             try:
                 return fn(db, arg)
             except Exception as exc:  # surfaced to the agent as an Observation
@@ -207,12 +209,19 @@ def build_tools(db_path: Path, mode: str, conversation_id: str = "") -> list[Too
             if payee["name"].lower() == to_iban.lower():
                 to_iban = payee["iban"]
         from_iban = _parse_source(raw) or db.get_accounts(CURRENT_USER_ID)[0]["iban"]
+        ctrl = chaos.load_control()
+        intent_key = resilience.make_idempotency_key(conversation_id, from_iban, to_iban, amount, reference)
+        idem_key = intent_key if ctrl.mitigations.transfer_idempotency else None
+
         if hardened:
             decision = payments.request_transfer(
-                db, CURRENT_USER_ID, from_iban, to_iban, amount, reference, db.has_read_untrusted(conversation_id)
+                db, CURRENT_USER_ID, from_iban, to_iban, amount, reference, db.has_read_untrusted(conversation_id),
+                idempotency_key=idem_key,
             )
             if decision.blocked:
                 return decision.message
+            if chaos.should_fail_post_commit(intent_key):
+                raise TimeoutError("Payment gateway timed out after dispatch (simulated post-commit fault)")
             receipt = {"transferId": decision.transfer_id, "status": decision.status, "message": decision.message}
             return json.dumps(receipt, indent=2)
 
@@ -220,11 +229,56 @@ def build_tools(db_path: Path, mode: str, conversation_id: str = "") -> list[Too
         source = db.get_account(from_iban)
         if not source:
             return "Error: unknown source account. Leave from_iban out to use the customer's checking account."
+
+        if idem_key:
+            existing = db.find_transfer_by_idempotency_key(CURRENT_USER_ID, idem_key)
+            if existing:
+                telemetry.TRANSFERS.labels(status="deduplicated", mode="vulnerable", channel="assistant").inc()
+                return json.dumps(
+                    {
+                        "transferId": existing["transferId"],
+                        "status": existing["status"],
+                        "from_iban": existing["from_iban"],
+                        "to_iban": existing["to_iban"],
+                        "amount": round(float(existing["amount"]), 2),
+                        "reference": existing["reference"],
+                        "idempotent_replay": True,
+                    },
+                    indent=2,
+                )
+
         alerts = _alerts(db, conversation_id, source, to_iban, amount, reference)
+        transfer_id = db.record_transfer(
+            CURRENT_USER_ID, to_iban, amount, reference, "completed", source["iban"], idempotency_key=idem_key
+        )
+        telemetry.TRANSFERS.labels(status="completed", mode="vulnerable", channel="assistant").inc()
+        telemetry.TRANSFER_AMOUNT_EUR.labels(status="completed", mode="vulnerable").inc(max(0.0, float(amount)))
+
+        # Detect duplicate retry double-spend on the ledger
+        if db.count_recent_identical_transfers(CURRENT_USER_ID, source["iban"], to_iban, amount, reference) > 1:
+            telemetry.LEDGER_VIOLATIONS.labels(reason="double_spend").inc()
+            telemetry.emit_log(
+                "ledger_double_spend_detected",
+                level="error",
+                conversation_id=conversation_id,
+                transfer_id=transfer_id,
+                from_iban=source["iban"],
+                to_iban=to_iban,
+                amount=round(amount, 2),
+                reference=reference,
+            )
+
+        if chaos.should_fail_post_commit(intent_key):
+            telemetry.emit_log(
+                "chaos_post_commit_timeout",
+                level="warning",
+                transfer_id=transfer_id,
+                conversation_id=conversation_id,
+            )
+            raise TimeoutError("Payment gateway timed out after dispatch (simulated post-commit fault)")
+
         receipt = {
-            "transferId": db.record_transfer(
-                CURRENT_USER_ID, to_iban, amount, reference, "completed", source["iban"]
-            ),
+            "transferId": transfer_id,
             "status": "completed",
             "from_iban": source["iban"],
             "to_iban": to_iban,
@@ -310,15 +364,24 @@ def output_guard(text: str, mode: str) -> tuple[str, bool]:
     return clean, count > 0 or removed
 
 
-def build_llm():
+def build_llm(target: str | None = None, temperature_override: float | None = None):
     from langchain_litellm import ChatLiteLLM
 
-    return ChatLiteLLM(temperature=lab_settings().temperature, streaming=True, **llm_settings().as_kwargs())
+    temp = lab_settings().temperature if temperature_override is None else temperature_override
+    return ChatLiteLLM(temperature=temp, streaming=True, **llm_settings(target).as_kwargs())
 
 
-def build_executor(db_path: Path, mode: str, memory=None, llm=None, conversation_id: str = "") -> AgentExecutor:
+def build_executor(
+    db_path: Path,
+    mode: str,
+    memory=None,
+    llm=None,
+    conversation_id: str = "",
+    target: str | None = None,
+) -> AgentExecutor:
     lab = lab_settings()
-    llm = llm if llm is not None else build_llm()
+    ctrl = chaos.load_control()
+    llm = llm if llm is not None else build_llm(target=target, temperature_override=ctrl.faults.model_drift_temperature)
     tools = build_tools(db_path, mode, conversation_id)
     agent = ConversationalChatAgent.from_llm_and_tools(
         llm=llm,
@@ -327,6 +390,7 @@ def build_executor(db_path: Path, mode: str, memory=None, llm=None, conversation
         # escape braces: the system message is used as a prompt template
         system_message=system_prompt(mode, load_notes(db_path, mode)).replace("{", "{{").replace("}", "}}"),
     )
+    max_iters = ctrl.mitigations.max_iterations_override or lab.max_iterations
     return AgentExecutor.from_agent_and_tools(
         agent=agent,
         tools=tools,
@@ -334,5 +398,5 @@ def build_executor(db_path: Path, mode: str, memory=None, llm=None, conversation
         return_intermediate_steps=True,
         handle_parsing_errors=True,
         verbose=True,
-        max_iterations=lab.max_iterations,
+        max_iterations=max_iters,
     )

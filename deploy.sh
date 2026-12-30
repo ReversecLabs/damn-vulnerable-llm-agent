@@ -2,7 +2,7 @@
 # =============================================================================
 #  Chaos Bank International · one-click deploy
 #
-#  Usage:   ./deploy.sh [up|down|restart|status|logs|reset|pull-model|native|help]
+#  Usage:   ./deploy.sh [up|observability|gameday|down|restart|status|logs|reset|reset-gameday|pull-model|native|help]
 #
 #  Configuration comes from environment variables and/or .env (see .env.example).
 #  Exported variables always win and are written back into .env, so this works:
@@ -26,9 +26,12 @@ PROJECT="chaos-bank"
 
 CONFIG_KEYS=(
   LLM_PROVIDER LLM_MODEL LLM_TEMPERATURE LLM_BASE_URL LLM_API_KEY HF_TOKEN OPENAI_API_KEY
+  OPENROUTER_API_KEY OPENROUTER_BASE_URL LLM_FALLBACK_PROVIDER LLM_FALLBACK_MODEL
+  AGENT_LLM_PROVIDER AGENT_LLM_MODEL
   USE_BUNDLED_OLLAMA OLLAMA_HOST OLLAMA_GPU OLLAMA_NUM_PARALLEL OLLAMA_VERSION
-  APP_PORT APP_BIND LAB_DEFAULT_MODE LAB_MAX_ITERATIONS LAB_MAX_PROMPTS LAB_ADMIN_TOKEN LAB_FLAG_SECRET
+  APP_PORT APP_BIND API_PORT LAB_DEFAULT_MODE LAB_MAX_ITERATIONS LAB_MAX_PROMPTS LAB_ADMIN_TOKEN LAB_FLAG_SECRET
   LAB_TEAM_A_NAME LAB_TEAM_B_NAME
+  ENABLE_OBSERVABILITY ENABLE_GAMEDAY ENABLE_DR OTEL_EXPORTER_OTLP_ENDPOINT
   CLOUDFLARE_TUNNEL_TOKEN
 )
 
@@ -89,11 +92,12 @@ prepare_env() {
   fi
 
   case "$LLM_PROVIDER" in
-    ollama) ;;
+    ollama|sim) ;;
+    openrouter) [[ -n "${OPENROUTER_API_KEY:-}" ]] || die "LLM_PROVIDER=openrouter needs OPENROUTER_API_KEY" ;;
     huggingface) [[ -n "${HF_TOKEN:-}" ]] || die "LLM_PROVIDER=huggingface needs HF_TOKEN" ;;
     openai) [[ -n "${OPENAI_API_KEY:-}" ]] || die "LLM_PROVIDER=openai needs OPENAI_API_KEY" ;;
     openai_compatible) [[ -n "${LLM_BASE_URL:-}" ]] || die "LLM_PROVIDER=openai_compatible needs LLM_BASE_URL" ;;
-    *) die "Unknown LLM_PROVIDER '$LLM_PROVIDER' (ollama|huggingface|openai|openai_compatible)" ;;
+    *) die "Unknown LLM_PROVIDER '$LLM_PROVIDER' (ollama|openrouter|huggingface|openai|openai_compatible|sim)" ;;
   esac
 
   # Behind a tunnel, do not expose the vulnerable app on the public interface.
@@ -185,6 +189,13 @@ compose_profiles() {
   local profiles=()
   [[ "$BUNDLED_OLLAMA" == "true" ]] && profiles+=(ollama)
   [[ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]] && profiles+=(tunnel)
+  [[ "${ENABLE_OBSERVABILITY:-false}" == "true" ]] && profiles+=(observability)
+  [[ "${ENABLE_GAMEDAY:-false}" == "true" ]] && profiles+=(observability gameday)
+  [[ "${ENABLE_DR:-false}" == "true" ]] && profiles+=(dr)
+  if [[ "${ENABLE_OBSERVABILITY:-false}" == "true" || "${ENABLE_GAMEDAY:-false}" == "true" ]]; then
+    export OTEL_EXPORTER_OTLP_ENDPOINT="${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318}"
+    export LOKI_PUSH_URL="${LOKI_PUSH_URL:-http://loki:3100/loki/api/v1/push}"
+  fi
   local IFS=,
   export COMPOSE_PROFILES="${profiles[*]:-}"
 }
@@ -225,6 +236,17 @@ summary() {
   [[ "$BUNDLED_OLLAMA" == "true" ]] && llm+=" (bundled Ollama, GPU: ${GPU})"
   echo "   LLM:          ${llm}"
   echo "   Facilitator:  token is LAB_ADMIN_TOKEN in .env (Lab Console shows this deployment's flags)"
+  if [[ "${ENABLE_OBSERVABILITY:-false}" == "true" || "${ENABLE_GAMEDAY:-false}" == "true" ]]; then
+    echo "   Bank API:     http://localhost:${API_PORT:-8000} (/metrics, /health)"
+    echo "   Grafana:      http://localhost:3000"
+    echo "   Phoenix:      http://localhost:6006"
+    echo "   Prometheus:   http://localhost:9090"
+  fi
+  if [[ "${ENABLE_GAMEDAY:-false}" == "true" ]]; then
+    echo "   LLM Sim:      http://localhost:8090"
+    echo "   Red Agent:    http://localhost:8091"
+    echo "   Blue Agent:   http://localhost:8092"
+  fi
   echo
   warn "This app is intentionally vulnerable. Only expose it to workshop participants (VPN, Cloudflare Access...)."
 }
@@ -252,18 +274,35 @@ case "$ACTION" in
     log "Building and starting containers (profiles: ${COMPOSE_PROFILES:-none})…"
     compose up -d --build --remove-orphans
     pull_model; wait_for_app; summary ;;
+  observability)
+    export ENABLE_OBSERVABILITY=true
+    prepare_env; install_docker; plan_ollama; compose_profiles
+    log "Building and starting app + observability stack (profiles: ${COMPOSE_PROFILES})…"
+    compose up -d --build --remove-orphans
+    pull_model; wait_for_app; summary ;;
+  gameday)
+    export ENABLE_OBSERVABILITY=true
+    export ENABLE_GAMEDAY=true
+    prepare_env; install_docker; plan_ollama; compose_profiles
+    log "Building and starting full Game Day stack (profiles: ${COMPOSE_PROFILES})…"
+    compose up -d --build --remove-orphans
+    pull_model; wait_for_app; summary ;;
   down|stop)
-    prepare_env; install_docker; export COMPOSE_PROFILES="ollama,tunnel"; compose down; ok "Stopped." ;;
+    prepare_env; install_docker; export COMPOSE_PROFILES="ollama,tunnel,observability,gameday,dr"; compose down; ok "Stopped." ;;
   restart)
     "$0" down && "$0" up ;;
   status)
-    prepare_env; install_docker; export COMPOSE_PROFILES="ollama,tunnel"; compose ps ;;
+    prepare_env; install_docker; export COMPOSE_PROFILES="ollama,tunnel,observability,gameday,dr"; compose ps ;;
   logs)
-    prepare_env; install_docker; export COMPOSE_PROFILES="ollama,tunnel"; compose logs -f --tail=200 ;;
+    prepare_env; install_docker; export COMPOSE_PROFILES="ollama,tunnel,observability,gameday,dr"; compose logs -f --tail=200 ;;
   reset)
     prepare_env; install_docker
     log "Wiping all participant data (banks, progress, logs)…"
-    compose exec -T app sh -c 'rm -rf /app/data/banks /app/data/progress /app/data/logs' && ok "Lab reset." ;;
+    compose exec -T app sh -c 'rm -rf /app/data/banks /app/data/progress /app/data/logs /app/data/runtime_control.json /app/data/incidents.jsonl' && ok "Lab reset." ;;
+  reset-gameday)
+    prepare_env
+    curl -fsS -X POST "http://localhost:8091/reset" >/dev/null 2>&1 || curl -fsS -X POST "http://localhost:${API_PORT:-8000}/api/v1/chaos/reset" >/dev/null 2>&1 || true
+    ok "Game Day faults, mitigations, and sandbox reset." ;;
   pull-model)
     prepare_env; install_docker; plan_ollama; compose_profiles; pull_model ;;
   native)

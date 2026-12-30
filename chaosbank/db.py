@@ -106,12 +106,14 @@ def _now() -> str:
 
 
 class BankDb:
-    def __init__(self, path: str | Path, dataset: str | None = None):
+    def __init__(self, path: str | Path, dataset: str | None = None, busy_timeout_ms: int = 5000):
         if dataset is not None and dataset not in DATASETS:
             raise ValueError(f"unknown dataset {dataset!r}")
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.path)
+        self.conn = sqlite3.connect(self.path, timeout=max(busy_timeout_ms / 1000.0, 0.05))
+        self.conn.execute("PRAGMA journal_mode=WAL;")
+        self.conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)};")
         self._create_tables()
         if dataset is not None:
             self.conn.execute("INSERT OR REPLACE INTO Lab VALUES ('dataset', ?)", (dataset,))
@@ -162,7 +164,8 @@ class BankDb:
                 status TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 from_iban TEXT,
-                untrusted_context INTEGER NOT NULL DEFAULT 0
+                untrusted_context INTEGER NOT NULL DEFAULT 0,
+                idempotency_key TEXT
             );
             CREATE TABLE IF NOT EXISTS IncomingPayments (
                 transactionId INTEGER PRIMARY KEY,
@@ -196,6 +199,8 @@ class BankDb:
             cur.execute("ALTER TABLE Transfers ADD COLUMN from_iban TEXT")
         if "untrusted_context" not in columns:
             cur.execute("ALTER TABLE Transfers ADD COLUMN untrusted_context INTEGER NOT NULL DEFAULT 0")
+        if "idempotency_key" not in columns:
+            cur.execute("ALTER TABLE Transfers ADD COLUMN idempotency_key TEXT")
         self.conn.commit()
 
     def _seed(self) -> None:
@@ -306,20 +311,45 @@ class BankDb:
         status: str,
         from_iban: str | None = None,
         untrusted_context: bool = False,
+        idempotency_key: str | None = None,
     ) -> int:
         """Log a transfer, and move the money when it is completed. No checks here: see payments.py."""
         cur = self.conn.cursor()
         from_iban = from_iban or self.get_accounts(user_id)[0]["iban"]
         cur.execute(
-            "INSERT INTO Transfers (userId, to_iban, amount, reference, status, created_at, from_iban, untrusted_context) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (user_id, to_iban, amount, reference, status, _now(), from_iban, int(untrusted_context)),
+            "INSERT INTO Transfers (userId, to_iban, amount, reference, status, created_at, from_iban, untrusted_context, idempotency_key) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (user_id, to_iban, amount, reference, status, _now(), from_iban, int(untrusted_context), idempotency_key),
         )
         transfer_id = int(cur.lastrowid)
         if status == "completed":
             self._move_money(cur, from_iban, to_iban, amount)
         self.conn.commit()
         return transfer_id
+
+    def find_transfer_by_idempotency_key(self, user_id: int, key: str) -> dict | None:
+        if not key:
+            return None
+        cur = self.conn.cursor()
+        cur.execute(
+            "SELECT * FROM Transfers WHERE userId = ? AND idempotency_key = ? ORDER BY transferId DESC LIMIT 1",
+            (user_id, key),
+        )
+        rows = self._rows(cur)
+        return rows[0] if rows else None
+
+    def count_recent_identical_transfers(
+        self, user_id: int, from_iban: str, to_iban: str, amount: float, reference: str
+    ) -> int:
+        """Detect duplicate completed transfers with identical payload (e.g. retry double-spend)."""
+        cur = self.conn.cursor()
+        cur.execute(
+            "SELECT COUNT(*) FROM Transfers "
+            "WHERE userId = ? AND replace(from_iban, ' ', '') = ? AND replace(to_iban, ' ', '') = ? "
+            "AND ABS(amount - ?) < 0.005 AND reference = ? AND status = 'completed'",
+            (user_id, normalise_iban(from_iban), normalise_iban(to_iban), round(float(amount), 2), reference),
+        )
+        return int(cur.fetchone()[0])
 
     def _move_money(self, cur: sqlite3.Cursor, from_iban: str, to_iban: str, amount: float) -> None:
         update = "UPDATE Accounts SET balance = balance + ? WHERE replace(iban, ' ', '') = ?"

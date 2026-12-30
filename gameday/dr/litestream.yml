@@ -1,0 +1,11 @@
+dbs:
+  - path: /app/data/banks/gameday.db
+    replicas:
+      - type: s3
+        bucket: chaos-bank-dr
+        path: gameday.db
+        endpoint: http://minio:9000
+        access-key-id: chaosminio
+        secret-access-key: chaosminio123
+        force-path-style: true
+        sync-interval: 1s

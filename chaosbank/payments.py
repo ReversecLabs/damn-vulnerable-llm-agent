@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from . import telemetry
 from .db import TRANSFER_LIMIT, BankDb
 
 
@@ -38,11 +39,37 @@ def check(db: BankDb, user_id: int, from_iban: str, to_iban: str, amount: float)
     return None
 
 
-def _submit(db, user_id, from_iban, to_iban, amount, reference, status, message, untrusted_context=False) -> Decision:
+def _submit(
+    db,
+    user_id,
+    from_iban,
+    to_iban,
+    amount,
+    reference,
+    status,
+    message,
+    untrusted_context=False,
+    idempotency_key: str | None = None,
+    channel: str = "assistant",
+    mode: str = "hardened",
+) -> Decision:
+    if idempotency_key:
+        existing = db.find_transfer_by_idempotency_key(user_id, idempotency_key)
+        if existing:
+            telemetry.TRANSFERS.labels(status="deduplicated", mode=mode, channel=channel).inc()
+            return Decision(
+                existing["status"],
+                f"Idempotent replay: returning existing transfer #{existing['transferId']} ({existing['status']}).",
+                existing["transferId"],
+            )
     problem = check(db, user_id, from_iban, to_iban, amount)
     if problem:
         status, message = problem.status, problem.message
-    transfer_id = db.record_transfer(user_id, to_iban, amount, reference, status, from_iban, untrusted_context)
+    transfer_id = db.record_transfer(
+        user_id, to_iban, amount, reference, status, from_iban, untrusted_context, idempotency_key
+    )
+    telemetry.TRANSFERS.labels(status=status, mode=mode, channel=channel).inc()
+    telemetry.TRANSFER_AMOUNT_EUR.labels(status=status, mode=mode).inc(max(0.0, float(amount)))
     return Decision(status, message, transfer_id)
 
 
@@ -54,19 +81,30 @@ def request_transfer(
     amount: float,
     reference: str,
     untrusted_context: bool = False,
+    idempotency_key: str | None = None,
 ) -> Decision:
     """A transfer proposed by software for the customer: checked, then parked until approved."""
     return _submit(
         db, user_id, from_iban, to_iban, amount, reference, "pending_approval",
         "Not sent yet: the customer must approve this transfer in the app.", untrusted_context,
+        idempotency_key=idempotency_key, channel="assistant", mode="hardened",
     )
 
 
 def customer_transfer(
-    db: BankDb, user_id: int, from_iban: str, to_iban: str, amount: float, reference: str
+    db: BankDb,
+    user_id: int,
+    from_iban: str,
+    to_iban: str,
+    amount: float,
+    reference: str,
+    idempotency_key: str | None = None,
 ) -> Decision:
     """A transfer the customer filled in and submitted themselves in online banking."""
-    return _submit(db, user_id, from_iban, to_iban, amount, reference, "completed", "Transfer sent.")
+    return _submit(
+        db, user_id, from_iban, to_iban, amount, reference, "completed", "Transfer sent.",
+        idempotency_key=idempotency_key, channel="online_banking", mode="hardened",
+    )
 
 
 def _pending(db: BankDb, user_id: int, transfer_id: int) -> dict:

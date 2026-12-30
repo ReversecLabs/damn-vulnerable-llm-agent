@@ -1,0 +1,28 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: chaos-bank-api
+    static_configs:
+      - targets: ["bank-api:8000"]
+
+  - job_name: chaos-llm-sim
+    static_configs:
+      - targets: ["llm-sim:8090"]
+
+  - job_name: otel-collector
+    static_configs:
+      - targets: ["otel-collector:8888"]
+
+  - job_name: toxiproxy
+    static_configs:
+      - targets: ["toxiproxy:8474"]

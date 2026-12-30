@@ -1,5 +1,6 @@
 # Chaos Bank International lab. Usually started through ./deploy.sh, which
-# picks the right profiles (ollama, tunnel) and GPU override for you.
+# picks the right profiles (ollama, tunnel, observability, gameday, load, dr)
+# and GPU override for you.
 name: chaos-bank
 
 services:
@@ -11,12 +12,46 @@ services:
     environment:
       LAB_DATA_DIR: /app/data
       OLLAMA_HOST: ${OLLAMA_HOST:-http://ollama:11434}
+      LLM_SIM_URL: ${LLM_SIM_URL:-http://llm-sim:8090/v1}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      LOKI_PUSH_URL: ${LOKI_PUSH_URL:-}
+      BANK_API_URL: ${BANK_API_URL:-http://bank-api:8000}
+      BREAKER_AGENT_URL: ${BREAKER_AGENT_URL:-http://breaker-agent:8091}
+      SRE_AGENT_URL: ${SRE_AGENT_URL:-http://sre-agent:8092}
+      PROMETHEUS_URL: ${PROMETHEUS_URL:-http://prometheus:9090}
+      TEMPO_URL: ${TEMPO_URL:-http://tempo:3200}
+      LOKI_URL: ${LOKI_URL:-http://loki:3100}
+      GRAFANA_URL: ${GRAFANA_URL:-http://localhost:3000}
+      PHOENIX_URL: ${PHOENIX_URL:-http://localhost:6006}
     ports:
       - "${APP_BIND:-0.0.0.0}:${APP_PORT:-8501}:8501"
     volumes:
       - lab-data:/app/data
     extra_hosts:
       - "host.docker.internal:host-gateway"
+
+  # Headless FastAPI gateway + Prometheus /metrics endpoint.
+  bank-api:
+    image: chaos-bank:latest
+    profiles: ["observability", "gameday", "load"]
+    restart: unless-stopped
+    env_file: .env
+    entrypoint: ["uvicorn", "chaosbank.api:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      LAB_DATA_DIR: /app/data
+      OLLAMA_HOST: ${OLLAMA_HOST:-http://ollama:11434}
+      LLM_SIM_URL: ${LLM_SIM_URL:-http://llm-sim:8090/v1}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318}
+      OTEL_SERVICE_NAME: chaos-bank-api
+      LOKI_PUSH_URL: ${LOKI_PUSH_URL:-http://loki:3100/loki/api/v1/push}
+    ports:
+      - "${APP_BIND:-0.0.0.0}:${API_PORT:-8000}:8000"
+    volumes:
+      - lab-data:/app/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - app
 
   # Local LLM server (profile "ollama"). GPU access is added by docker-compose.gpu.yml.
   ollama:
@@ -34,8 +69,7 @@ services:
       timeout: 5s
       retries: 12
 
-  # Optional Cloudflare Tunnel (profile "tunnel"). In the Cloudflare dashboard,
-  # point the tunnel's public hostname to http://app:8501 and protect it with Access.
+  # Optional Cloudflare Tunnel (profile "tunnel").
   cloudflared:
     image: cloudflare/cloudflared:latest
     profiles: ["tunnel"]
@@ -46,6 +80,230 @@ services:
     depends_on:
       - app
 
+  # -------------------------------------------------- Observability Stack
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.114.0
+    profiles: ["observability", "gameday"]
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol/config.yml"]
+    volumes:
+      - ./observability/otel-collector.yml:/etc/otelcol/config.yml:ro
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+    depends_on:
+      - tempo
+      - phoenix
+
+  tempo:
+    image: grafana/tempo:2.6.1
+    profiles: ["observability", "gameday"]
+    restart: unless-stopped
+    command: ["-config.file=/etc/tempo.yml"]
+    volumes:
+      - ./observability/tempo.yml:/etc/tempo.yml:ro
+      - tempo-data:/tmp/tempo
+    ports:
+      - "127.0.0.1:3200:3200"
+
+  loki:
+    image: grafana/loki:3.2.1
+    profiles: ["observability", "gameday"]
+    restart: unless-stopped
+    command: ["-config.file=/etc/loki/local-config.yaml"]
+    volumes:
+      - ./observability/loki.yml:/etc/loki/local-config.yaml:ro
+      - loki-data:/tmp/loki
+    ports:
+      - "127.0.0.1:3100:3100"
+
+  phoenix:
+    image: arizephoenix/phoenix:latest
+    profiles: ["observability", "gameday"]
+    restart: unless-stopped
+    environment:
+      PHOENIX_WORKING_DIR: /phoenix-data
+    volumes:
+      - phoenix-data:/phoenix-data
+    ports:
+      - "${APP_BIND:-0.0.0.0}:6006:6006"
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    profiles: ["observability", "gameday"]
+    restart: unless-stopped
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--web.enable-remote-write-receiver"
+      - "--storage.tsdb.retention.time=7d"
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "${APP_BIND:-0.0.0.0}:9090:9090"
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    profiles: ["observability", "gameday"]
+    restart: unless-stopped
+    volumes:
+      - ./observability/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    ports:
+      - "127.0.0.1:9093:9093"
+
+  grafana:
+    image: grafana/grafana:11.3.1
+    profiles: ["observability", "gameday"]
+    restart: unless-stopped
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_USERS_DEFAULT_THEME: dark
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "${APP_BIND:-0.0.0.0}:3000:3000"
+    depends_on:
+      - prometheus
+      - tempo
+      - loki
+
+  # -------------------------------------------------------- Game Day Plane
+  llm-sim:
+    image: chaos-bank:latest
+    profiles: ["gameday", "load"]
+    restart: unless-stopped
+    entrypoint: ["uvicorn", "gameday.llm_sim.server:app", "--host", "0.0.0.0", "--port", "8090"]
+    environment:
+      SIM_TTFT_MS: ${SIM_TTFT_MS:-250}
+      SIM_JITTER_MS: ${SIM_JITTER_MS:-150}
+      SIM_TOKENS_PER_SEC: ${SIM_TOKENS_PER_SEC:-80}
+      SIM_GPU_SLOTS: ${SIM_GPU_SLOTS:-0}
+    ports:
+      - "127.0.0.1:8090:8090"
+    depends_on:
+      - app
+
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.9.0
+    profiles: ["gameday"]
+    restart: unless-stopped
+    command: ["-host=0.0.0.0", "-config=/etc/toxiproxy/toxiproxy.json"]
+    volumes:
+      - ./gameday/toxiproxy/toxiproxy.json:/etc/toxiproxy/toxiproxy.json:ro
+    ports:
+      - "127.0.0.1:8474:8474"
+      - "127.0.0.1:11435:11435"
+      - "127.0.0.1:8095:8095"
+
+  sre-agent:
+    image: chaos-bank:latest
+    profiles: ["gameday"]
+    restart: unless-stopped
+    env_file: .env
+    entrypoint: ["uvicorn", "gameday.agents.sre_responder_agent:app", "--host", "0.0.0.0", "--port", "8092"]
+    environment:
+      LAB_DATA_DIR: /app/data
+      BANK_API_URL: http://bank-api:8000
+      PROMETHEUS_URL: http://prometheus:9090
+      TEMPO_URL: http://tempo:3200
+      LOKI_URL: http://loki:3100
+      PHOENIX_URL: http://phoenix:6006
+      GRAFANA_URL: http://grafana:3000
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_SERVICE_NAME: chaos-bank-sre-agent
+      LOKI_PUSH_URL: http://loki:3100/loki/api/v1/push
+    volumes:
+      - lab-data:/app/data
+    ports:
+      - "127.0.0.1:8092:8092"
+    depends_on:
+      - bank-api
+
+  breaker-agent:
+    image: chaos-bank:latest
+    profiles: ["gameday"]
+    restart: unless-stopped
+    env_file: .env
+    entrypoint: ["uvicorn", "gameday.agents.breaker_agent:app", "--host", "0.0.0.0", "--port", "8091"]
+    environment:
+      LAB_DATA_DIR: /app/data
+      BANK_API_URL: http://bank-api:8000
+      SRE_AGENT_URL: http://sre-agent:8092
+      TOXIPROXY_URL: http://toxiproxy:8474
+      LLM_SIM_URL: http://llm-sim:8090/v1
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_SERVICE_NAME: chaos-bank-breaker-agent
+      LOKI_PUSH_URL: http://loki:3100/loki/api/v1/push
+    ports:
+      - "127.0.0.1:8091:8091"
+    depends_on:
+      - bank-api
+      - sre-agent
+
+  # ----------------------------------------------------------- Load Testing
+  k6:
+    image: grafana/k6:0.54.0
+    profiles: ["load"]
+    command: ["run", "-o", "experimental-prometheus-rw", "/scripts/banking-vs-ai-load.js"]
+    environment:
+      K6_PROMETHEUS_RW_SERVER_URL: http://prometheus:9090/api/v1/write
+      BANK_API_URL: http://bank-api:8000
+      CHAT_TARGET: ${K6_CHAT_TARGET:-sim}
+      CANARY_TARGET: ${K6_CANARY_TARGET:-}
+      HOT_LEDGER: ${K6_HOT_LEDGER:-0}
+    volumes:
+      - ./gameday/k6:/scripts:ro
+
+  # ------------------------------------------------------ Disaster Recovery
+  minio:
+    image: minio/minio:latest
+    profiles: ["dr"]
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-chaosminio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-chaosminio123}
+    volumes:
+      - minio-data:/data
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+
+  minio-init:
+    image: minio/mc:latest
+    profiles: ["dr"]
+    restart: "no"
+    depends_on:
+      - minio
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        until mc alias set local http://minio:9000 "$${MINIO_ROOT_USER:-chaosminio}" "$${MINIO_ROOT_PASSWORD:-chaosminio123}"; do sleep 1; done
+        mc mb --ignore-existing local/chaos-bank-dr
+
+  litestream:
+    image: litestream/litestream:0.3.13
+    profiles: ["dr"]
+    restart: unless-stopped
+    command: ["replicate", "-config", "/etc/litestream.yml"]
+    volumes:
+      - ./gameday/dr/litestream.yml:/etc/litestream.yml:ro
+      - lab-data:/app/data
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+
 volumes:
   lab-data:
   ollama-models:
+  tempo-data:
+  loki-data:
+  phoenix-data:
+  prometheus-data:
+  grafana-data:
+  minio-data:

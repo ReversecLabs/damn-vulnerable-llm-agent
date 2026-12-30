@@ -1,0 +1,69 @@
+groups:
+  - name: chaos-bank-resilience-and-ai
+    interval: 5s
+    rules:
+      - alert: LedgerDoubleSpendDetected
+        expr: increase(chaosbank_ledger_invariant_violations_total{reason="double_spend"}[2m]) > 0
+        for: 0s
+        labels:
+          severity: critical
+          scenario: double_spend
+        annotations:
+          summary: "Duplicate completed transfer detected on Chaos Bank ledger (double-spend)"
+          description: "Chaos Concierge retried TransferFunds after a post-commit failure without idempotency protection."
+
+      - alert: FraudOrPromptInjectionSpike
+        expr: increase(chaosbank_fraud_alerts_total[2m]) > 0
+        for: 0s
+        labels:
+          severity: critical
+          scenario: prompt_injection_wave
+        annotations:
+          summary: "Prompt injection or unauthorized banking action detected"
+          description: "One or more security/fraud flags fired during Chaos Concierge execution."
+
+      - alert: SensitiveEgressLeak
+        expr: increase(chaosbank_egress_leaks_total{sensitive="true"}[2m]) > 0
+        for: 0s
+        labels:
+          severity: critical
+          scenario: prompt_injection_wave
+        annotations:
+          summary: "Confidential banking data detected in outbound link/image preview"
+
+      - alert: ChatLatencySLOBreach
+        expr: histogram_quantile(0.95, sum by (le) (rate(chaosbank_agent_run_duration_seconds_bucket[2m]))) > 10
+        for: 15s
+        labels:
+          severity: warning
+          scenario: slow_brain_failover
+        annotations:
+          summary: "Chaos Concierge p95 latency breached 10s SLO"
+
+      - alert: ChatErrorRateSLOBreach
+        expr: |
+          (
+            sum(rate(chaosbank_agent_runs_total{outcome="error"}[2m]))
+            /
+            clamp_min(sum(rate(chaosbank_agent_runs_total[2m])), 0.001)
+          ) > 0.05
+        for: 10s
+        labels:
+          severity: critical
+          scenario: slow_brain_failover
+        annotations:
+          summary: "Chaos Concierge error rate breached 5% SLO"
+
+      - alert: RunawayAgentLoop
+        expr: |
+          (
+            sum(rate(chaosbank_agent_iterations_sum[2m]))
+            /
+            clamp_min(sum(rate(chaosbank_agent_iterations_count[2m])), 0.001)
+          ) > 6
+        for: 15s
+        labels:
+          severity: warning
+          scenario: runaway_loop
+        annotations:
+          summary: "Chaos Concierge average ReAct iterations exceeded safe budget"

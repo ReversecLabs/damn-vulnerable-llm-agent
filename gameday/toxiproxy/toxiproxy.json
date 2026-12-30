@@ -1,0 +1,14 @@
+[
+  {
+    "name": "ollama",
+    "listen": "0.0.0.0:11435",
+    "upstream": "ollama:11434",
+    "enabled": true
+  },
+  {
+    "name": "llm-sim",
+    "listen": "0.0.0.0:8095",
+    "upstream": "llm-sim:8090",
+    "enabled": true
+  }
+]
